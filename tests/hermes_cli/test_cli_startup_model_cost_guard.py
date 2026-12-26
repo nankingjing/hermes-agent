@@ -304,3 +304,84 @@ def test_top_level_oneshot_rejects_noninteractive_gpt55_pro_startup_override(
     err = capsys.readouterr().err
     assert "EXPENSIVE MODEL WARNING" in err
     assert "non-interactive" in err
+
+
+def test_provider_override_does_not_query_default_provider_pricing(
+    main_mod, monkeypatch
+):
+    """--provider must price the selected route, not the default model.base_url."""
+    default_url = "https://inference-api.nousresearch.com/v1"
+    for model_url in (default_url, "", "https://stale-default.example/v1"):
+        lookups = []
+
+        def fake_fetch(base_url, api_key=""):
+            lookups.append((base_url, api_key))
+            return {}
+
+        monkeypatch.setattr(
+            "hermes_cli.config.load_config",
+            lambda url=model_url: {
+                "model": {"provider": "nous", "base_url": url},
+                "providers": {"omlx": {"base_url": "http://127.0.0.1:8000/v1"}},
+            },
+        )
+        monkeypatch.setattr("agent.models_dev.get_model_info", lambda *_a, **_k: None)
+        monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", fake_fetch)
+
+        main_mod._confirm_startup_expensive_model_override(
+            Namespace(provider="omlx", model="local-test-only")
+        )
+
+        assert lookups == []
+
+
+@pytest.mark.parametrize(
+    "args, config, expected",
+    [
+        (
+            Namespace(provider="relay", model="relay-model"),
+            {
+                "model": {"provider": "nous", "base_url": "https://default.example/v1", "api_key": "default-key"},
+                "providers": {"relay": {"base_url": "https://relay.example/v1", "api_key": "relay-key"}},
+            },
+            ("relay", "https://relay.example/v1", "relay-key"),
+        ),
+        (
+            Namespace(provider="local-only", model="local-model"),
+            {
+                "model": {"provider": "nous", "base_url": "https://default.example/v1", "api_key": "default-key"},
+            },
+            ("local-only", "", ""),
+        ),
+        (
+            Namespace(model="some-model"),
+            {
+                "model": {"provider": "nous", "base_url": "https://default.example/v1", "api_key": "default-key"},
+            },
+            ("nous", "https://default.example/v1", "default-key"),
+        ),
+        (
+            Namespace(provider="relay", model="relay-model", base_url="https://flag.example/v1", api_key="flag-key"),
+            {
+                "model": {"provider": "nous", "base_url": "https://default.example/v1", "api_key": "default-key"},
+                "providers": {"relay": {"base_url": "https://relay.example/v1", "api_key": "relay-key"}},
+            },
+            ("relay", "https://flag.example/v1", "flag-key"),
+        ),
+    ],
+)
+def test_startup_guard_prices_the_effective_route(
+    main_mod, monkeypatch, args, config, expected
+):
+    seen = []
+
+    def capture(model, **kwargs):
+        seen.append((kwargs["provider"], kwargs["base_url"], kwargs["api_key"]))
+        return []
+
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: config)
+    monkeypatch.setattr("hermes_cli.model_selection_guards.selection_warnings", capture)
+
+    main_mod._confirm_startup_expensive_model_override(args)
+
+    assert seen == [expected]

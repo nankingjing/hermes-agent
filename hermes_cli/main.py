@@ -1100,6 +1100,31 @@ def _has_any_provider_configured(*, strict_profile_scope: bool = False) -> bool:
     return False
 
 
+def _startup_guard_route(config: dict, model_cfg: dict, provider: str, explicit_provider: str,
+                         args) -> tuple[str, str]:
+    """Effective (base_url, api_key) to price for this startup invocation.
+
+    ``model.base_url``/``api_key`` belong to the configured default provider. Pairing them with a
+    different ``--provider`` override let the host-first pricing router query the default provider's
+    metadata. An override resolves its own configured ``providers:``/``custom_providers:`` entry; a
+    provider without one gets no URL, so an unknown route makes no metadata lookup."""
+    configured_provider = (model_cfg.get("provider") or "").strip()
+    same_provider = not explicit_provider
+    if explicit_provider:
+        from hermes_cli.runtime_provider import _same_registered_provider
+        same_provider = _same_registered_provider(provider.lower(), configured_provider.lower())
+    base_url = (model_cfg.get("base_url") or "").strip() if same_provider else ""
+    api_key = (model_cfg.get("api_key") or "").strip() if base_url else ""
+    if not base_url:
+        from hermes_cli.runtime_provider_custom import _get_named_custom_provider
+        entry = _get_named_custom_provider(provider, config=config, resolve_credentials=False) or {}
+        base_url = str(entry.get("base_url") or "").strip()
+        api_key = str(entry.get("api_key") or "").strip()
+    # Explicit --base-url/--api-key flags are the route the gateway freezes for this session.
+    return ((getattr(args, "base_url", None) or "").strip() or base_url,
+            (getattr(args, "api_key", None) or "").strip() or api_key)
+
+
 def _confirm_startup_expensive_model_override(args) -> None:
     """Guard startup -m/--provider overrides before the first API call."""
     explicit_model = (getattr(args, "model", None) or "").strip()
@@ -1132,13 +1157,14 @@ def _confirm_startup_expensive_model_override(args) -> None:
         return
     provider = (explicit_provider or model_cfg.get("provider") or "").strip()
     try:
+        base_url, api_key = _startup_guard_route(config, model_cfg, provider, explicit_provider, args)
         # Unified registry: cost guard + id-keyed guards (e.g. the
         # data-training-tier warning) all fire at startup too.
         warnings = selection_warnings(
             model,
             provider=provider,
-            base_url=(model_cfg.get("base_url") or ""),
-            api_key=(model_cfg.get("api_key") or ""),
+            base_url=base_url,
+            api_key=api_key,
         )
     except Exception as exc:
         logger.warning("startup model cost guard failed for %s/%s: %s", provider, model, exc)
